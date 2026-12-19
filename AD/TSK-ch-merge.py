@@ -16,6 +16,9 @@ import os
 import re
 import json
 import subprocess
+import sys
+
+CONSTRAINT_TYPES = ("ik", "transform", "path")
 
 # ==========================================
 # ⚙️ 模型参数配置区
@@ -118,29 +121,30 @@ def preprocess_target_layer_json(layer_data, offset_y, root_name):
                         for kf in b_anim["translate"]:
                             kf["y"] = kf.get("y", 0) + offset_y
 
-def remap_mesh_vertices(vertices, uvs_len, bone_offset):
-    """重映射带权网格的骨骼索引"""
-    if not vertices or bone_offset == 0:
+def remap_mesh_vertices(vertices, coordinate_count, bone_offset):
+    """普通路径只有 x/y 坐标，只有带权顶点才包含骨骼索引。"""
+    if not vertices or len(vertices) == coordinate_count or bone_offset == 0:
         return vertices
-    
-    if uvs_len and len(vertices) == uvs_len:
-        return vertices
-        
-    new_vertices = list(vertices)
+
+    result = list(vertices)
     i = 0
-    while i < len(new_vertices):
-        try:
-            bone_count = int(new_vertices[i])
-            i += 1
-            for _ in range(bone_count):
-                new_vertices[i] = int(new_vertices[i]) + bone_offset
-                i += 4
-        except (IndexError, ValueError):
-            break
-            
-    return new_vertices
+    while i < len(result):
+        count = int(result[i])
+        if count != result[i] or count < 0 or i + 1 + 4 * count > len(result):
+            raise ValueError(f"带权顶点数据格式错误，位置 {i}")
+        i += 1
+        for _ in range(count):
+            result[i] = int(result[i]) + bone_offset
+            i += 4
+    return result
 
 def merge_spine_custom_layers():
+    # Windows 批处理启动时控制台常见 cp1252/cp936 编码，不支持脚本中的图标字符。
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
     pattern = re.compile(MODEL_CONFIG["FILE_PATTERN"], re.IGNORECASE)
     root_bone_name = MODEL_CONFIG["ROOT_BONE_NAME"]
     
@@ -256,8 +260,8 @@ def merge_spine_custom_layers():
                     if "path" in new_data: 
                         new_data["path"] = prefix + new_data["path"]
                     if "vertices" in new_data:
-                        uvs_len = len(new_data.get("uvs", []))
-                        new_data["vertices"] = remap_mesh_vertices(new_data["vertices"], uvs_len, bone_offset)
+                        coordinate_count = len(new_data.get("uvs", [])) or 2 * new_data.get("vertexCount", 0)
+                        new_data["vertices"] = remap_mesh_vertices(new_data["vertices"], coordinate_count, bone_offset)
                     new_attach_map[new_attach_name] = new_data
                     
                     # 补全可能未在 slots 中指明的默认附件名
@@ -328,28 +332,19 @@ def merge_spine_custom_layers():
                             target_list = target_anim.setdefault(key, [])
                             target_list.extend(val)
 
-        # E. 合并约束
-        if "ik" in part_data:
-            main_ik = main_data.setdefault("ik", [])
-            for ik_item in part_data["ik"]:
-                new_ik = ik_item.copy()
-                new_ik["name"] = prefix + new_ik["name"]
-                if "bones" in new_ik:
-                    new_ik["bones"] = [prefix + b for b in new_ik["bones"]]
-                if "target" in new_ik:
-                    new_ik["target"] = prefix + new_ik["target"]
-                main_ik.append(new_ik)
-
-        if "transform" in part_data:
-            main_trans = main_data.setdefault("transform", [])
-            for tr_item in part_data["transform"]:
-                new_tr = tr_item.copy()
-                new_tr["name"] = prefix + new_tr["name"]
-                if "bones" in new_tr:
-                    new_tr["bones"] = [prefix + b for b in new_tr["bones"]]
-                if "target" in new_tr:
-                    new_tr["target"] = prefix + new_tr["target"]
-                main_trans.append(new_tr)
+        # E. 动画轨道与约束定义使用相同前缀。三类约束共享全局执行顺序。
+        order_base = sum(len(main_data.get(k, [])) for k in CONSTRAINT_TYPES)
+        constraints = [(k, c) for k in CONSTRAINT_TYPES for c in part_data.get(k, [])]
+        constraints.sort(key=lambda pair: pair[1].get("order", 0))
+        for local_index, (kind, item) in enumerate(constraints):
+            order = order_base + local_index
+            merged = item.copy()
+            merged["order"] = order
+            merged["name"] = prefix + item["name"]
+            merged["bones"] = [prefix + bone for bone in item["bones"]]
+            # path 的 target 是插槽，ik 和 transform 的 target 是骨骼。
+            merged["target"] = prefix + item["target"]
+            main_data.setdefault(kind, []).append(merged)
 
         # F. 合并 Atlas 图集
         part_name = os.path.splitext(part_file)[0]
@@ -458,6 +453,33 @@ def merge_spine_custom_layers():
                     for slot_name in slots_to_remove:
                         del anim_data["slots"][slot_name]
                         print(f"  └─ 已成功修复 [{anim_name}]：解除对手部插槽 [{slot_name}] 的误隐藏！")
+
+    # 导出前检查动画引用的约束确实存在，避免写出运行时读取时索引越界的文件。
+    constraint_order = []
+    for constraint_type in CONSTRAINT_TYPES:
+        for item in main_data.get(constraint_type, []):
+            constraint_order.append((item.get("order", 0), constraint_type, item.get("name")))
+    constraint_order.sort()
+    expected_order = list(range(len(constraint_order)))
+    actual_order = [item[0] for item in constraint_order]
+    if actual_order != expected_order:
+        raise ValueError(f"约束 order 必须连续且全局唯一: {actual_order}")
+
+    for anim_name, anim_content in main_data.get("animations", {}).items():
+        for constraint_type in CONSTRAINT_TYPES:
+            defined = {
+                item.get("name")
+                for item in main_data.get(constraint_type, [])
+                if isinstance(item, dict) and item.get("name")
+            }
+            tracks = anim_content.get(constraint_type, {})
+            if isinstance(tracks, dict):
+                missing = sorted(set(tracks) - defined)
+                if missing:
+                    raise ValueError(
+                        f"动画 [{anim_name}] 引用了未定义的 {constraint_type} 约束: "
+                        + ", ".join(missing)
+                    )
 
     # 输出导出
     output_json = "combined_model.json"
