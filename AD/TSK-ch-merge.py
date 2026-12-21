@@ -19,6 +19,9 @@ import subprocess
 import sys
 
 CONSTRAINT_TYPES = ("ik", "transform", "path")
+# 所有输入、输出和转换器都使用当前工作目录中的相对路径。
+# bat 会先切换到自身所在目录，因此不依赖任何固定盘符或绝对路径。
+BASE_DIR = "."
 
 # ==========================================
 # ⚙️ 模型参数配置区
@@ -75,17 +78,17 @@ def load_skel_file(file_path):
 
     if is_binary:
         json_file_path = os.path.splitext(file_path)[0] + ".json"
-        if os.path.exists("SpineSkeletonDataConverter.exe"):
+        converter = os.path.join(BASE_DIR, "SpineSkeletonDataConverter.exe")
+        fallback_converter = os.path.join(BASE_DIR, "skel2json.exe")
+        if os.path.exists(converter):
             print(f"  🔍 正在解包二进制模型: {os.path.basename(file_path)} ...")
-            subprocess.run(["SpineSkeletonDataConverter.exe", file_path, json_file_path], check=True)
-            with open(json_file_path, "r", encoding="utf-8") as jf:
-                return json.load(jf)
-        elif os.path.exists("skel2json.exe"):
-            subprocess.run(["skel2json.exe", file_path, json_file_path], check=True)
-            with open(json_file_path, "r", encoding="utf-8") as jf:
-                return json.load(jf)
+            subprocess.run([converter, file_path, json_file_path], check=True)
+        elif os.path.exists(fallback_converter):
+            subprocess.run([fallback_converter, file_path, json_file_path], check=True)
         else:
-            raise FileNotFoundError("未在当前目录下找到 SpineSkeletonDataConverter.exe 或 skel2json.exe！")
+            raise FileNotFoundError("未找到 SpineSkeletonDataConverter.exe 或 skel2json.exe")
+        with open(json_file_path, "r", encoding="utf-8") as jf:
+            return json.load(jf)
 
 def preprocess_target_layer_json(layer_data, offset_y, root_name):
     """对目标图层的顶级骨骼及其动画平移帧执行预处理偏移"""
@@ -149,7 +152,7 @@ def merge_spine_custom_layers():
     root_bone_name = MODEL_CONFIG["ROOT_BONE_NAME"]
     
     found_files = []
-    for f in os.listdir('.'):
+    for f in os.listdir(BASE_DIR):
         if f.startswith('combined_model'):
             continue
         match = pattern.match(f)
@@ -158,11 +161,13 @@ def merge_spine_custom_layers():
             if suffix in [x.lower() for x in MODEL_CONFIG["IGNORE_LAYERS"]]:
                 print(f"🙈 [已跳过] 忽略特定图层文件: {f}")
                 continue
-            found_files.append((suffix, f))
+            found_files.append((suffix, os.path.join(BASE_DIR, f)))
             
     if not found_files:
-        print(f"❌ 未在当前目录下找到符合正则 '{MODEL_CONFIG['FILE_PATTERN']}' 的模型文件！")
-        return
+        raise FileNotFoundError(
+            "当前工作目录中未找到符合规则的部件 .skel；"
+            "请从模型文件所在文件夹运行脚本，没有生成或覆盖任何 combined_model 输出文件。"
+        )
 
     layer_priority = MODEL_CONFIG["LAYER_PRIORITY"]
     found_files.sort(key=lambda item: layer_priority.get(item[0], 99))
@@ -257,8 +262,12 @@ def merge_spine_custom_layers():
                     new_data = attach_data.copy()
                     if "name" in new_data: 
                         new_data["name"] = prefix + new_data["name"]
-                    if "path" in new_data: 
+                    if "path" in new_data:
                         new_data["path"] = prefix + new_data["path"]
+                    # Spine 4.x linkedmesh 的 parent 是同一皮肤中的附件名，
+                    # 也必须和附件本身一样加上部件前缀；skin 名称保持原样。
+                    if new_data.get("type") == "linkedmesh" and new_data.get("parent"):
+                        new_data["parent"] = prefix + new_data["parent"]
                     if "vertices" in new_data:
                         coordinate_count = len(new_data.get("uvs", [])) or 2 * new_data.get("vertexCount", 0)
                         new_data["vertices"] = remap_mesh_vertices(new_data["vertices"], coordinate_count, bone_offset)
@@ -347,30 +356,29 @@ def merge_spine_custom_layers():
             main_data.setdefault(kind, []).append(merged)
 
         # F. 合并 Atlas 图集
-        part_name = os.path.splitext(part_file)[0]
-        part_atlas = part_name + ".atlas"
-        if os.path.exists(part_atlas):
-            with open(part_atlas, "r", encoding="utf-8") as f:
-                atlas_lines = f.readlines()
-            cleaned_lines = []
-            for i, line in enumerate(atlas_lines):
-                stripped = line.strip()
-                if not stripped or ':' in stripped or stripped.lower().endswith(('.png', '.jpg', '.jpeg', '.webp')):
-                    cleaned_lines.append(line)
-                else:
-                    is_real_page = False
-                    for j in range(i + 1, len(atlas_lines)):
-                        next_s = atlas_lines[j].strip()
-                        if next_s:
-                            if next_s.startswith(('size:', 'format:', 'filter:', 'repeat:')):
-                                is_real_page = True
-                            break
-                    if is_real_page:
-                        cleaned_lines.append(line)
-                    else:
-                        indent = line[:-len(line.lstrip())]
-                        cleaned_lines.append(f"{indent}{prefix}{stripped}\n")
-            combined_atlas_content += "\n" + "".join(cleaned_lines) + "\n"
+        part_atlas = os.path.splitext(part_file)[0] + ".atlas"
+        if not os.path.isfile(part_atlas):
+            raise FileNotFoundError(f"部件 [{part_file}] 缺少对应图集: {part_atlas}")
+        with open(part_atlas, "r", encoding="utf-8-sig") as f:
+            atlas_lines = f.readlines()
+        if not any(line.strip().lower().startswith("size:") for line in atlas_lines):
+            raise ValueError(f"图集格式无效（找不到 size: 页面头）: {part_atlas}")
+
+        cleaned_lines = []
+        for i, line in enumerate(atlas_lines):
+            stripped = line.strip()
+            if not stripped:
+                cleaned_lines.append("\n")
+                continue
+            # 页面头后面紧跟 size:；区域名后面通常是 bounds:/rotate: 等。
+            next_nonempty = next((x.strip() for x in atlas_lines[i + 1:] if x.strip()), "")
+            is_page = next_nonempty.startswith("size:")
+            if is_page or ":" in stripped or stripped.lower().endswith((".png", ".jpg", ".jpeg", ".webp")):
+                cleaned_lines.append(line if line.endswith("\n") else line + "\n")
+            else:
+                indent = line[:-len(line.lstrip())]
+                cleaned_lines.append(f"{indent}{prefix}{stripped}\n")
+        combined_atlas_content += "\n" + "".join(cleaned_lines).rstrip() + "\n"
 
     # G. 自动生成开关动作 (支持独立开关与多图层组合开关)
     print("\n🎬 正在生成图层的开关动作 (Show/Hide)...")
@@ -482,25 +490,37 @@ def merge_spine_custom_layers():
                     )
 
     # 输出导出
-    output_json = "combined_model.json"
-    output_atlas = "combined_model.atlas"
-    output_skel = "combined_model.skel"
+    output_json = os.path.join(BASE_DIR, "combined_model.json")
+    output_atlas = os.path.join(BASE_DIR, "combined_model.atlas")
+    output_skel = os.path.join(BASE_DIR, "combined_model.skel")
     
-    with open(output_json, "w", encoding="utf-8") as f:
-        json.dump(main_data, f, indent=4, ensure_ascii=False)
+    if not combined_atlas_content.strip():
+        raise ValueError("合并后的 atlas 内容为空；已停止写出，避免覆盖已有有效文件。")
+    if not any(line.strip().lower().startswith("size:") for line in combined_atlas_content.splitlines()):
+        raise ValueError("合并后的 atlas 缺少 size: 页面头；已停止写出。")
 
-    with open(output_atlas, "w", encoding="utf-8") as f:
+    # 先写临时文件，全部成功后再替换正式输出，避免异常时留下 0KB 文件。
+    temp_json = output_json + ".tmp"
+    temp_atlas = output_atlas + ".tmp"
+    with open(temp_json, "w", encoding="utf-8") as f:
+        json.dump(main_data, f, indent=4, ensure_ascii=False)
+    with open(temp_atlas, "w", encoding="utf-8", newline="\n") as f:
         f.write(combined_atlas_content)
+    if os.path.getsize(temp_atlas) == 0:
+        raise IOError("临时 atlas 文件为 0 字节；已停止替换正式文件。")
+    os.replace(temp_json, output_json)
+    os.replace(temp_atlas, output_atlas)
 
     print("\n" + "="*60)
     print("🎉 [合并完成]！已成功包含组合开关与手部误隐修复：")
     print(f"1️⃣ JSON 配置文件: {output_json}")
     print(f"2️⃣ 图集配置文件: {output_atlas}")
 
-    if os.path.exists("SpineSkeletonDataConverter.exe"):
+    converter = os.path.join(BASE_DIR, "SpineSkeletonDataConverter.exe")
+    if os.path.exists(converter):
         print("🔄 正在转码导出二进制文件 [combined_model.skel] ...")
         try:
-            subprocess.run(["SpineSkeletonDataConverter.exe", output_json, output_skel], check=True)
+            subprocess.run([converter, output_json, output_skel], check=True)
             print(f"3️⃣ 二进制模型文件: {output_skel}")
         except Exception as e:
             print(f"⚠️ 转码二进制文件失败: {e}")
